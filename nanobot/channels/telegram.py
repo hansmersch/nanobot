@@ -7,7 +7,10 @@ import re
 from typing import TYPE_CHECKING
 
 from loguru import logger
-from telegram import BotCommand, Update
+from telegram import BotCommand, Update, InlineKeyboardButton, InlineKeyboardMarkup
+from nanobot.agent.job_tracker import job_manager
+from nanobot.system.hooks import hook_manager
+from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
 from nanobot.bus.events import OutboundMessage
@@ -104,11 +107,19 @@ class TelegramChannel(BaseChannel):
         bus: MessageBus,
         groq_api_key: str = "",
         session_manager: SessionManager | None = None,
+        tool_executor: Any = None,
+        tool_definitions: list[dict[str, Any]] | None = None,
+        on_tool_call: Any = None,
+        is_session_busy: Any = None,
     ):
         super().__init__(config, bus)
         self.config: TelegramConfig = config
         self.groq_api_key = groq_api_key
         self.session_manager = session_manager
+        self.tool_executor = tool_executor
+        self.tool_definitions = tool_definitions or []
+        self.on_tool_call = on_tool_call
+        self.is_session_busy = is_session_busy
         self._app: Application | None = None
         self._chat_ids: dict[str, int] = {}  # Map sender_id to chat_id for replies
         self._typing_tasks: dict[str, asyncio.Task] = {}  # chat_id -> typing loop task
@@ -135,8 +146,8 @@ class TelegramChannel(BaseChannel):
         # Add message handler for text, photos, voice, documents
         self._app.add_handler(
             MessageHandler(
-                (filters.TEXT | filters.PHOTO | filters.VOICE | filters.AUDIO | filters.Document.ALL) 
-                & ~filters.COMMAND, 
+                (filters.TEXT | filters.PHOTO | filters.VOICE | filters.AUDIO | filters.Document.ALL)
+                & ~filters.COMMAND,
                 self._on_message
             )
         )
@@ -151,21 +162,43 @@ class TelegramChannel(BaseChannel):
         bot_info = await self._app.bot.get_me()
         logger.info(f"Telegram bot @{bot_info.username} connected")
         
+        # NEW: Allow plugins to register handlers and modify BOT_COMMANDS
+        from nanobot.system.hooks import hook_manager
+        await hook_manager.emit("telegram.init", app=self._app, channel=self)
+
         try:
-            await self._app.bot.set_my_commands(self.BOT_COMMANDS)
-            logger.debug("Telegram bot commands registered")
+            # Deduplicate commands by name
+            unique_commands = {}
+            for cmd in self.BOT_COMMANDS:
+                unique_commands[cmd.command] = cmd
+            
+            await self._app.bot.set_my_commands(list(unique_commands.values()))
+            logger.debug(f"Telegram bot commands registered ({len(unique_commands)} commands)")
         except Exception as e:
             logger.warning(f"Failed to register bot commands: {e}")
         
         # Start polling (this runs until stopped)
-        await self._app.updater.start_polling(
-            allowed_updates=["message"],
-            drop_pending_updates=True  # Ignore old messages on startup
-        )
+        try:
+            await self._app.updater.start_polling(
+                allowed_updates=["message", "callback_query"],
+                drop_pending_updates=True,  # Ignore old messages on startup
+                poll_interval=1.0,  # Add delay between polls to reduce connection issues
+                timeout=30  # Increase timeout for get_updates
+            )
+        except Exception as e:
+            logger.error(f"Error starting Telegram polling: {e}")
+            raise
         
-        # Keep running until stopped
+        # Keep running until stopped with error recovery
         while self._running:
-            await asyncio.sleep(1)
+            try:
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in Telegram polling loop: {e}")
+                # Brief pause before continuing to avoid rapid error loops
+                await asyncio.sleep(2)
     
     async def stop(self) -> None:
         """Stop the Telegram bot."""
@@ -196,6 +229,81 @@ class TelegramChannel(BaseChannel):
             chat_id = int(msg.chat_id)
             # Convert markdown to Telegram HTML
             html_content = _markdown_to_telegram_html(msg.content)
+            
+            # Validate HTML content
+            if not html_content or len(html_content.strip()) == 0:
+                logger.warning(f"HTML conversion produced empty content, using escaped original")
+                html_content = msg.content.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            
+            # Check if we should edit an existing job message
+            job_id = msg.metadata.get("job_id")
+            is_intermediate = msg.metadata.get("intermediate", False)
+            
+            if job_id:
+                job = await job_manager.get_job(job_id)
+                if job and job.message_id:
+                    try:
+                        # ASSERT: We should only be editing timeline messages, not already-consumed text messages
+                        # If job.message_id exists but was already consumed, that's a bug
+                        message_id_int = int(job.message_id)
+                        
+                        # CRITICAL: Remove from timeline cache BEFORE editing to prevent race condition
+                        # where _update_timeline edits it back to timeline while we're converting to text
+                        await hook_manager.emit("telegram.timeline.consumed",
+                            job_id=job_id,
+                            message_id=message_id_int
+                        )
+                        logger.info(f"Pre-emptively removed job {job_id} from timeline cache before editing message {message_id_int}")
+                        
+                        # Edit the current timeline message to show the content
+                        # CRITICAL: Remove reply_markup to clear inline keyboard buttons
+                        logger.info(f"Editing message {job.message_id} for job {job_id} with content length {len(html_content)}")
+                        await self._app.bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=int(job.message_id),
+                            text=html_content,
+                            parse_mode="HTML",
+                            reply_markup=None  # Remove inline keyboard to prevent stale button clicks
+                        )
+                        logger.info(f"Successfully edited message {job.message_id} for job {job_id}")
+                        
+                        # Handle post-consumption logic (clear message_id, request new timeline if intermediate)
+                        await self._consume_timeline(job_id, message_id_int, is_intermediate, chat_id)
+                        
+                        return
+                    except Exception as e:
+                        if "message is not modified" in str(e).lower():
+                            logger.info(f"Message {job.message_id} not modified (same content)")
+                            return
+                        logger.error(f"Failed to edit job message {job.message_id} with HTML: {e}")
+                        # Try editing with plain text instead
+                        try:
+                            # Remove from cache before editing (race condition prevention)
+                            await hook_manager.emit("telegram.timeline.consumed",
+                                job_id=job_id,
+                                message_id=int(job.message_id)
+                            )
+                            
+                            logger.info(f"Retrying edit with plain text for job {job_id}")
+                            await self._app.bot.edit_message_text(
+                                chat_id=chat_id,
+                                message_id=int(job.message_id),
+                                text=msg.content,
+                                parse_mode=None,  # No parsing
+                                reply_markup=None  # Remove inline keyboard
+                            )
+                            logger.info(f"Successfully edited message {job.message_id} with plain text")
+                            
+                            # Handle post-consumption logic (clear message_id, request new timeline if intermediate)
+                            await self._consume_timeline(job_id, int(job.message_id), is_intermediate, chat_id, source="plain text")
+                            
+                            return
+                        except Exception as e2:
+                            logger.error(f"Failed to edit with plain text too: {e2}")
+                            # Editing failed - we must still send the content
+                            # The old timeline will remain, which is unfortunate but we can't delete it
+                            logger.warning(f"Timeline editing failed for job {job_id}, sending content as new message")
+
             await self._app.bot.send_message(
                 chat_id=chat_id,
                 text=html_content,
@@ -344,9 +452,43 @@ class TelegramChannel(BaseChannel):
         logger.debug(f"Telegram message from {sender_id}: {content[:50]}...")
         
         str_chat_id = str(chat_id)
+        session_key = f"telegram:{str_chat_id}"
         
         # Start typing indicator before processing
         self._start_typing(str_chat_id)
+        
+        # Check if session is busy - if so, use existing job instead of creating new one
+        # The message will be queued in the agent loop and injected mid-operation
+        job_id_for_metadata = None
+        if self.is_session_busy and self.is_session_busy(session_key):
+            # Get the last active job for this session
+            from nanobot.agent.job_tracker import job_manager
+            last_job = await job_manager.get_last_job(session_key)
+            if last_job:
+                job_id_for_metadata = last_job.id
+                logger.info(f"Session {session_key} is busy, using existing job {last_job.id}")
+            else:
+                logger.info(f"Session {session_key} is busy but no active job found")
+        else:
+            # Create job for tracking and emit hook for timeline creation
+            from nanobot.agent.job_tracker import job_manager
+            
+            job = await job_manager.create_job(
+                session_key=session_key,
+                channel="telegram",
+                chat_id=str_chat_id,
+                user_message=content,
+            )
+            job_id_for_metadata = job.id
+            
+            # Emit hook to create initial timeline
+            logger.info(f"DEBUG: About to emit agent.job.created hook for job {job.id}")
+            await hook_manager.emit("agent.job.created",
+                job=job,
+                channel="telegram",
+                chat_id=str_chat_id,
+            )
+            logger.info(f"DEBUG: Emitted agent.job.created hook for job {job.id}")
         
         # Forward to the message bus
         await self._handle_message(
@@ -359,7 +501,8 @@ class TelegramChannel(BaseChannel):
                 "user_id": user.id,
                 "username": user.username,
                 "first_name": user.first_name,
-                "is_group": message.chat.type != "private"
+                "is_group": message.chat.type != "private",
+                "job_id": job_id_for_metadata,
             }
         )
     
@@ -379,12 +522,44 @@ class TelegramChannel(BaseChannel):
         """Repeatedly send 'typing' action until cancelled."""
         try:
             while self._app:
-                await self._app.bot.send_chat_action(chat_id=int(chat_id), action="typing")
+                await self._app.bot.send_chat_action(chat_id=int(chat_id), action=ChatAction.TYPING)
                 await asyncio.sleep(4)
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.debug(f"Typing indicator stopped for {chat_id}: {e}")
+    
+    async def _consume_timeline(self, job_id: str, message_id: int, is_intermediate: bool, chat_id: int, source: str = "") -> None:
+        """Common logic after consuming a timeline message (converting to text).
+        
+        Removes from cache, clears job.message_id, and requests new timeline if intermediate.
+        """
+        # Clear job.message_id so subsequent messages create NEW messages
+        await job_manager.set_message_id(job_id, None)
+        logger.info(f"Cleared message_id for job {job_id} after consuming message {message_id}")
+        
+        # If this is an intermediate message, request a new timeline from plugin
+        if is_intermediate:
+            await self._request_timeline_creation(job_id, chat_id, source)
+    
+    async def _request_timeline_creation(self, job_id: str, chat_id: int, source: str = "") -> None:
+        """Request the plugin to create a new timeline after intermediate message.
+        
+        This centralizes timeline creation requests to avoid race conditions.
+        All timeline creation should go through the plugin via hooks.
+        """
+        source_str = f" ({source})" if source else ""
+        logger.info(f"Requesting new timeline for job {job_id}{source_str}")
+        await asyncio.sleep(0.1)
+        
+        # Emit the hook - the plugin (core.py) will handle timeline creation with proper locking
+        try:
+            await hook_manager.emit("telegram.timeline.create_request",
+                job_id=job_id,
+                chat_id=chat_id
+            )
+        except Exception as e:
+            logger.error(f"Error requesting timeline creation for job {job_id}: {e}")
     
     def _get_extension(self, media_type: str, mime_type: str | None) -> str:
         """Get file extension based on media type."""

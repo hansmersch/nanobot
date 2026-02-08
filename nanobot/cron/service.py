@@ -9,7 +9,7 @@ from typing import Any, Callable, Coroutine
 
 from loguru import logger
 
-from nanobot.cron.types import CronJob, CronJobState, CronPayload, CronSchedule, CronStore
+from nanobot.cron.types import CronJob, CronJobState, CronPayload, CronSchedule, CronStore, DeliverTo
 
 
 def _now_ms() -> int:
@@ -33,7 +33,8 @@ def _compute_next_run(schedule: CronSchedule, now_ms: int) -> int | None:
             cron = croniter(schedule.expr, time.time())
             next_time = cron.get_next()
             return int(next_time * 1000)
-        except Exception:
+        except Exception as e:
+            logger.warning(f"Invalid cron expression '{schedule.expr}': {e}")
             return None
     
     return None
@@ -77,7 +78,7 @@ class CronService:
                         payload=CronPayload(
                             kind=j["payload"].get("kind", "agent_turn"),
                             message=j["payload"].get("message", ""),
-                            deliver=j["payload"].get("deliver", False),
+                            deliver_to=j["payload"].get("deliverTo", "agent"),
                             channel=j["payload"].get("channel"),
                             to=j["payload"].get("to"),
                         ),
@@ -124,7 +125,7 @@ class CronService:
                     "payload": {
                         "kind": j.payload.kind,
                         "message": j.payload.message,
-                        "deliver": j.payload.deliver,
+                        "deliverTo": j.payload.deliver_to,
                         "channel": j.payload.channel,
                         "to": j.payload.to,
                     },
@@ -235,15 +236,17 @@ class CronService:
         job.state.last_run_at_ms = start_ms
         job.updated_at_ms = _now_ms()
         
-        # Handle one-shot jobs
-        if job.schedule.kind == "at":
-            if job.delete_after_run:
-                self._store.jobs = [j for j in self._store.jobs if j.id != job.id]
-            else:
-                job.enabled = False
-                job.state.next_run_at_ms = None
+        # Handle one-shot jobs (delete_after_run works for all schedule types)
+        if job.delete_after_run:
+            self._store.jobs = [j for j in self._store.jobs if j.id != job.id]
+            self._save_store()  # Save immediately to prevent re-execution
+            logger.info(f"Cron: deleted one-shot job '{job.name}' ({job.id})")
+        elif job.schedule.kind == "at":
+            # One-time "at" jobs get disabled after running
+            job.enabled = False
+            job.state.next_run_at_ms = None
         else:
-            # Compute next run
+            # Recurring jobs compute next run
             job.state.next_run_at_ms = _compute_next_run(job.schedule, _now_ms())
     
     # ========== Public API ==========
@@ -259,7 +262,7 @@ class CronService:
         name: str,
         schedule: CronSchedule,
         message: str,
-        deliver: bool = False,
+        deliver_to: DeliverTo = "agent",
         channel: str | None = None,
         to: str | None = None,
         delete_after_run: bool = False,
@@ -276,7 +279,7 @@ class CronService:
             payload=CronPayload(
                 kind="agent_turn",
                 message=message,
-                deliver=deliver,
+                deliver_to=deliver_to,
                 channel=channel,
                 to=to,
             ),

@@ -177,6 +177,46 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         model_overrides=(),
     ),
 
+    # Z.ai Coding: Zhipu's coding-focused API endpoint (OpenAI-compatible).
+    # Uses a different base URL than standard Zhipu API.
+    # MUST come before zhipu to avoid matching "glm" keyword first.
+    # Marked as local to force api_base usage and avoid LiteLLM's Zhipu routing.
+    ProviderSpec(
+        name="zaicoding",
+        keywords=("zaicoding",),
+        env_key="OPENAI_API_KEY",          # OpenAI-compatible, so use OPENAI_API_KEY
+        display_name="Z.ai Coding",
+        litellm_prefix="hosted_vllm",      # Use hosted_vllm prefix for custom OpenAI-compatible
+        skip_prefixes=(),
+        env_extras=(),
+        is_gateway=False,
+        is_local=True,                     # Treat as local to force api_base usage
+        detect_by_key_prefix="",
+        detect_by_base_keyword="api.z.ai",
+        default_api_base="https://api.z.ai/api/coding/paas/v4",
+        strip_model_prefix=True,           # strip provider prefix for OpenAI-compatible
+        model_overrides=(),
+    ),
+
+    # Z.ai Coding Plan: Zhipu's coding plan API endpoint (OpenAI-compatible).
+    # Same as zaicoding but with explicit "zaicodingplan" config key.
+    ProviderSpec(
+        name="zaicodingplan",
+        keywords=("zaicodingplan",),
+        env_key="OPENAI_API_KEY",          # OpenAI-compatible, so use OPENAI_API_KEY
+        display_name="Z.ai Coding Plan",
+        litellm_prefix="hosted_vllm",      # Use hosted_vllm prefix for custom OpenAI-compatible
+        skip_prefixes=(),
+        env_extras=(),
+        is_gateway=False,
+        is_local=True,                     # Treat as local to force api_base usage
+        detect_by_key_prefix="",
+        detect_by_base_keyword="api.z.ai/api/coding",
+        default_api_base="https://api.z.ai/api/coding/paas/v4",
+        strip_model_prefix=True,           # strip provider prefix for OpenAI-compatible
+        model_overrides=(),
+    ),
+
     # Zhipu: LiteLLM uses "zai/" prefix.
     # Also mirrors key to ZHIPUAI_API_KEY (some LiteLLM paths check that).
     # skip_prefixes: don't add "zai/" when already routed via gateway.
@@ -186,7 +226,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         env_key="ZAI_API_KEY",
         display_name="Zhipu AI",
         litellm_prefix="zai",              # glm-4 → zai/glm-4
-        skip_prefixes=("zhipu/", "zai/", "openrouter/", "hosted_vllm/"),
+        skip_prefixes=("zhipu/", "zai/", "openrouter/", "hosted_vllm/", "zaicoding/"),
         env_extras=(
             ("ZHIPUAI_API_KEY", "{api_key}"),
         ),

@@ -291,6 +291,7 @@ def _make_provider(config):
 def gateway(
     port: int = typer.Option(18790, "--port", "-p", help="Gateway port"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
+    force: bool = typer.Option(False, "--force", help="Kill existing gateway processes"),
 ):
     """Start the nanobot gateway."""
     from nanobot.config.loader import load_config, get_data_dir
@@ -301,6 +302,112 @@ def gateway(
     from nanobot.cron.service import CronService
     from nanobot.cron.types import CronJob
     from nanobot.heartbeat.service import HeartbeatService
+    # NEW: Load plugins (registers hooks for Telegram UI, job tracking, etc.)
+    from nanobot import plugins
+
+    if force:
+        import subprocess
+        import time as time_mod
+        import os
+        import signal as sig
+        
+        current_pid = os.getpid()
+        try:
+            # Find all gateway processes using pgrep (more reliable)
+            result = subprocess.run(
+                ["pgrep", "-f", "nanobot gateway"], capture_output=True, text=True
+            )
+            pids = [
+                int(p) for p in result.stdout.strip().split("\n") if p and int(p) != current_pid
+            ]
+
+            if pids:
+                console.print(f"[yellow]Killing {len(pids)} existing gateway process(es)...[/yellow]")
+                for pid in pids:
+                    try:
+                        # Try SIGTERM first
+                        os.kill(pid, sig.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                
+                # Wait for processes to terminate
+                time_mod.sleep(2)
+                
+                # Check again and SIGKILL if necessary
+                result = subprocess.run(
+                    ["pgrep", "-f", "nanobot gateway"], capture_output=True, text=True
+                )
+                still_running = [
+                    int(p) for p in result.stdout.strip().split("\n") if p and int(p) != current_pid
+                ]
+                
+                if still_running:
+                    console.print(f"[red]Some processes still running, using SIGKILL...[/red]")
+                    for pid in still_running:
+                        try:
+                            os.kill(pid, sig.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    time_mod.sleep(1)
+                
+                console.print("[green]✓[/green] Old gateway(s) terminated")
+            
+            # Also clean up orphaned IPython kernel processes (only nanobot's kernels)
+            try:
+                # Find kernels that have "nanobot_ipython" in their command line
+                result = subprocess.run(
+                    ["pgrep", "-a", "-f", "nanobot_ipython"], capture_output=True, text=True
+                )
+                
+                ipython_pids = []
+                for line in result.stdout.strip().split("\n"):
+                    if line and "ipykernel_launcher" in line:
+                        try:
+                            pid = int(line.split()[0])
+                            ipython_pids.append(pid)
+                        except (ValueError, IndexError):
+                            continue
+                
+                if ipython_pids:
+                    console.print(f"[yellow]Cleaning up {len(ipython_pids)} orphaned nanobot IPython kernel(s)...[/yellow]")
+                    for pid in ipython_pids:
+                        try:
+                            os.kill(pid, sig.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    
+                    time_mod.sleep(1)
+                    
+                    # SIGKILL any survivors
+                    result = subprocess.run(
+                        ["pgrep", "-a", "-f", "nanobot_ipython"], capture_output=True, text=True
+                    )
+                    still_running = []
+                    for line in result.stdout.strip().split("\n"):
+                        if line and "ipykernel_launcher" in line:
+                            try:
+                                pid = int(line.split()[0])
+                                still_running.append(pid)
+                            except (ValueError, IndexError):
+                                continue
+                    
+                    for pid in still_running:
+                        try:
+                            os.kill(pid, sig.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    
+                    console.print("[green]✓[/green] Orphaned nanobot IPython kernels cleaned up")
+            except Exception as e:
+                console.print(f"[dim]Could not clean up IPython kernels: {e}[/dim]")
+                
+        except Exception as e:
+            console.print(f"[dim]Could not kill existing gateways: {e}[/dim]")
+
+    # Configure logging
+    from loguru import logger
+    log_file = "/tmp/nanobot.log"
+    logger.add(log_file, rotation="10 MB", retention="3 days", level="DEBUG")
     
     if verbose:
         import logging
@@ -313,6 +420,11 @@ def gateway(
     provider = _make_provider(config)
     session_manager = SessionManager(config.workspace_path)
     
+    # Initialize job manager with workspace for persistence
+    from nanobot.agent.job_tracker import job_manager
+    job_manager._persist_dir = config.workspace_path / ".nanobot"
+    job_manager._persist_file = job_manager._persist_dir / "jobs.json"
+    
     # Create cron service first (callback set after agent creation)
     cron_store_path = get_data_dir() / "cron" / "jobs.json"
     cron = CronService(cron_store_path)
@@ -324,7 +436,6 @@ def gateway(
         workspace=config.workspace_path,
         model=config.agents.defaults.model,
         max_iterations=config.agents.defaults.max_tool_iterations,
-        brave_api_key=config.tools.web.search.api_key or None,
         exec_config=config.tools.exec,
         cron_service=cron,
         restrict_to_workspace=config.tools.restrict_to_workspace,
@@ -363,7 +474,12 @@ def gateway(
     )
     
     # Create channel manager
-    channels = ChannelManager(config, bus, session_manager=session_manager)
+    channels = ChannelManager(
+        config, 
+        bus, 
+        session_manager=session_manager,
+        is_session_busy=agent._is_processing,
+    )
     
     if channels.enabled_channels:
         console.print(f"[green]✓[/green] Channels enabled: {', '.join(channels.enabled_channels)}")
@@ -378,6 +494,20 @@ def gateway(
     
     async def run():
         try:
+            # Handle any interrupted jobs from previous session
+            await job_manager.handle_interrupted_jobs(bus)
+            
+            # NEW: Emit hook for gateway startup (allows plugins to initialize)
+            from nanobot.system.hooks import hook_manager
+            await hook_manager.emit("gateway.start",
+                bus=bus,
+                config=config,
+                agent=agent,
+                channels=channels,
+                cron=cron,
+                heartbeat=heartbeat
+            )
+
             await cron.start()
             await heartbeat.start()
             await asyncio.gather(
@@ -428,7 +558,6 @@ def agent(
         bus=bus,
         provider=provider,
         workspace=config.workspace_path,
-        brave_api_key=config.tools.web.search.api_key or None,
         exec_config=config.tools.exec,
         restrict_to_workspace=config.tools.restrict_to_workspace,
     )
