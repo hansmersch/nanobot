@@ -404,10 +404,34 @@ def gateway(
         except Exception as e:
             console.print(f"[dim]Could not kill existing gateways: {e}[/dim]")
 
-    # Configure logging
+    # Configure logging with timestamps
     from loguru import logger
+    import sys
+    
     log_file = "/tmp/nanobot.log"
-    logger.add(log_file, rotation="10 MB", retention="3 days", level="DEBUG")
+    
+    # Remove default handler and add custom ones with timestamps
+    logger.remove()
+    
+    # Console format with timestamps
+    console_format = (
+        "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
+        "<level>{level: <8}</level> | "
+        "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - "
+        "<level>{message}</level>"
+    )
+    
+    # File format with timestamps
+    file_format = (
+        "{time:YYYY-MM-DD HH:mm:ss.SSS} | "
+        "{level: <8} | "
+        "{name}:{function}:{line} - "
+        "{message}"
+    )
+    
+    # Add handlers
+    logger.add(log_file, rotation="10 MB", retention="3 days", level="DEBUG", format=file_format)
+    logger.add(sys.stderr, level="DEBUG" if verbose else "INFO", format=console_format)
     
     if verbose:
         import logging
@@ -451,7 +475,7 @@ def gateway(
             channel=job.payload.channel or "cli",
             chat_id=job.payload.to or "direct",
         )
-        if job.payload.deliver and job.payload.to:
+        if job.payload.deliver_to and job.payload.to:
             from nanobot.bus.events import OutboundMessage
             await bus.publish_outbound(OutboundMessage(
                 channel=job.payload.channel or "cli",
@@ -857,11 +881,14 @@ def cron_add(
     store_path = get_data_dir() / "cron" / "jobs.json"
     service = CronService(store_path)
     
+    # Convert boolean deliver to string deliver_to
+    deliver_to = "both" if deliver and to else "agent"
+    
     job = service.add_job(
         name=name,
         schedule=schedule,
         message=message,
-        deliver=deliver,
+        deliver_to=deliver_to,
         to=to,
         channel=channel,
     )
@@ -926,12 +953,51 @@ def cron_run(
     else:
         console.print(f"[red]Failed to run job {job_id}[/red]")
 
-
-# ============================================================================
-# Status Commands
-# ============================================================================
-
-
+@cron_app.command("logs")
+def cron_logs(
+    job_id: str = typer.Argument(None, help="Job ID to filter logs"),
+    limit: int = typer.Option(20, "--limit", "-n", help="Number of entries to show"),
+    json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON"),
+):
+    """View job execution logs."""
+    from nanobot.config.loader import get_data_dir
+    from nanobot.cron.service import CronService
+    
+    store_path = get_data_dir() / "cron" / "jobs.json"
+    service = CronService(store_path)
+    
+    logs = service.get_logs(job_id=job_id, limit=limit)
+    
+    if not logs:
+        console.print("No logs found.")
+        return
+    
+    if json_output:
+        import json as json_mod
+        console.print(json_mod.dumps(logs, indent=2))
+        return
+    
+    table = Table(title=f"Cron Job Logs ({len(logs)} entries)")
+    table.add_column("Time", style="dim")
+    table.add_column("Job", style="cyan")
+    table.add_column("Status")
+    table.add_column("Duration")
+    table.add_column("Error", style="red")
+    
+    for entry in logs:
+        status = "[green]ok[/green]" if entry.get("status") == "ok" else "[red]error[/red]"
+        duration = f"{entry.get('duration_ms', 0)}ms"
+        error = entry.get("error", "")[:30] if entry.get("error") else ""
+        
+        table.add_row(
+            entry.get("timestamp", "")[:19],
+            entry.get("job_name", entry.get("job_id", ""))[:15],
+            status,
+            duration,
+            error,
+        )
+    
+    console.print(table)
 @app.command()
 def status():
     """Show nanobot status."""

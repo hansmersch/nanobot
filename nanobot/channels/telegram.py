@@ -247,28 +247,34 @@ class TelegramChannel(BaseChannel):
                         # If job.message_id exists but was already consumed, that's a bug
                         message_id_int = int(job.message_id)
                         
+                        # CRITICAL FIX: Clear job.message_id IMMEDIATELY to prevent race condition
+                        # where _update_timeline finds job.message_id still set after message is consumed
+                        consumed_msg_id = int(job.message_id)
+                        await job_manager.set_message_id(job_id, None)
+                        logger.info(f"[RACE-FIX] Cleared job.message_id for job {job_id} before consuming message {consumed_msg_id}")
+                        
                         # CRITICAL: Remove from timeline cache BEFORE editing to prevent race condition
                         # where _update_timeline edits it back to timeline while we're converting to text
                         await hook_manager.emit("telegram.timeline.consumed",
                             job_id=job_id,
-                            message_id=message_id_int
+                            message_id=consumed_msg_id
                         )
-                        logger.info(f"Pre-emptively removed job {job_id} from timeline cache before editing message {message_id_int}")
+                        logger.info(f"Pre-emptively removed job {job_id} from timeline cache before editing message {consumed_msg_id}")
                         
                         # Edit the current timeline message to show the content
                         # CRITICAL: Remove reply_markup to clear inline keyboard buttons
-                        logger.info(f"Editing message {job.message_id} for job {job_id} with content length {len(html_content)}")
+                        logger.info(f"[RACE-FIX] Editing consumed message {consumed_msg_id} for job {job_id} (job.message_id is now None)")
                         await self._app.bot.edit_message_text(
                             chat_id=chat_id,
-                            message_id=int(job.message_id),
+                            message_id=consumed_msg_id,
                             text=html_content,
                             parse_mode="HTML",
                             reply_markup=None  # Remove inline keyboard to prevent stale button clicks
                         )
-                        logger.info(f"Successfully edited message {job.message_id} for job {job_id}")
+                        logger.info(f"[RACE-FIX] Successfully edited message {consumed_msg_id} for job {job_id}")
                         
-                        # Handle post-consumption logic (clear message_id, request new timeline if intermediate)
-                        await self._consume_timeline(job_id, message_id_int, is_intermediate, chat_id)
+                        # Handle post-consumption logic (request new timeline if intermediate)
+                        await self._consume_timeline(job_id, consumed_msg_id, is_intermediate, chat_id)
                         
                         return
                     except Exception as e:

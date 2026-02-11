@@ -117,11 +117,13 @@ class AgentLoop:
         self.tools.register(RestartGatewayTool())
 
         # IPython tool (stateful Python execution)
+        # Using subprocess mode to avoid AsyncLibraryNotFoundError with Telegram
         self.tools.register(IPythonTool(
             working_dir=str(self.workspace),
             timeout=60,
             restrict_to_workspace=self.restrict_to_workspace,
             message_callback=self.bus.publish_outbound,
+            mode="subprocess",  # Subprocess mode prevents async context corruption
         ))
 
         # Model management tools
@@ -365,6 +367,12 @@ class AgentLoop:
                         )
                         await self.bus.publish_outbound(intermediate_msg)
                         logger.info("Intermediate message sent successfully")
+                        
+                        # CRITICAL: Persist intermediate message to session immediately
+                        # This ensures context is not lost if gateway restarts
+                        session.add_message("assistant", response.content, intermediate=True)
+                        self.sessions.save(session)
+                        logger.debug(f"Persisted intermediate message to session {msg.session_key}")
                     except Exception as e:
                         logger.error(f"Failed to send intermediate message: {e}")
 

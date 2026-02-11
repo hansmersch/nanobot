@@ -223,7 +223,7 @@ class TelegramUIPlugin:
             logger.debug(f"Timeline disabled, skipping creation for job {job.id}")
             return
             
-        logger.info(f"DEBUG _on_job_created called for job={job.id}, channel={channel}, chat_id={chat_id}")
+        logger.info(f"[TIMELINE-TRACE] _on_job_created START: job={job.id}, channel={channel}, chat_id={chat_id}, existing_msg={job.message_id}")
         if channel != "telegram":
             logger.debug(f"Ignoring job created for channel {channel}")
             return
@@ -244,11 +244,13 @@ class TelegramUIPlugin:
                 message_id = await self._create_timeline_message(
                     chat_id_int, job, view_state
                 )
+                logger.info(f"[TIMELINE-CACHE-SET] Initial: job={job.id}, message_id={message_id}, cache_size={len(self._job_timeline_message)}")
                 self._job_timeline_message[job.id] = (chat_id_int, message_id)
                 self._job_should_recreate_timeline[job.id] = True
                 
                 # Update job record with message_id so channel can find it for editing
                 await job_manager.set_message_id(job.id, str(message_id))
+                logger.info(f"[TIMELINE-CACHE-CONFIRM] Initial: job={job.id} in cache={job.id in self._job_timeline_message}")
                 logger.info(f"Successfully created initial timeline for job {job.id} with message_id {message_id}")
                 
             except Exception as e:
@@ -342,12 +344,13 @@ class TelegramUIPlugin:
                 f"CRITICAL BUG: New timeline message {message_id} for job {job_id} " \
                 f"is already consumed by job {self._consumed_message_ids.get(message_id)}!"
             
+            logger.info(f"[TIMELINE-CACHE-SET] Created: job={job_id}, message_id={message_id}, existing={job_id in self._job_timeline_message}")
             self._job_timeline_message[job_id] = (chat_id_int, message_id)
             # Don't set _job_should_recreate_timeline to True - we have a valid timeline
             self._job_should_recreate_timeline[job_id] = False
             # Clear the sending intermediate flag since new timeline is now ready
             self._job_sending_intermediate[job_id] = False
-            logger.info(f"Updated timeline cache for job {job_id}: message_id={message_id}")
+            logger.info(f"[TIMELINE-CACHE-CONFIRM] Created: job={job_id}, message_id={message_id}")
         except Exception as e:
             logger.error(f"Error updating timeline cache: {e}")
 
@@ -370,6 +373,8 @@ class TelegramUIPlugin:
             self._consumed_message_ids[message_id] = job_id
             # Also clear from timeline tracking
             if job_id in self._job_timeline_message:
+                cached_msg_id = self._job_timeline_message[job_id][1]
+                logger.info(f"[TIMELINE-CACHE-DEL] Consumed: job={job_id}, message_id={cached_msg_id}, consumed_msg={message_id}, match={cached_msg_id == message_id}")
                 del self._job_timeline_message[job_id]
             # Clean up locks to prevent memory leak
             if job_id in self._timeline_locks:
@@ -438,12 +443,15 @@ class TelegramUIPlugin:
                     f"CRITICAL BUG: Created timeline message {message_id} for job {job_id} " \
                     f"but this message_id is already in consumed set!"
                 
+                logger.info(f"[TIMELINE-CACHE-SET] Recreated: job={job_id}, message_id={message_id}, existing={job_id in self._job_timeline_message}")
                 self._job_timeline_message[job_id] = (chat_id_int, message_id)
                 self._job_should_recreate_timeline[job_id] = False
+                # Clear intermediate flag now that timeline is recreated
+                self._job_sending_intermediate[job_id] = False
 
                 # Update job record with message_id
                 await job_manager.set_message_id(job_id, str(message_id))
-                logger.info(f"Created new timeline for job {job_id} with message_id {message_id}")
+                logger.info(f"[TIMELINE-CACHE-CONFIRM] Recreated: job={job_id}, message_id={message_id}, in_cache={job_id in self._job_timeline_message}")
 
         except Exception as e:
             logger.error(f"Error creating timeline for job {job_id}: {e}")
@@ -565,6 +573,8 @@ class TelegramUIPlugin:
                 if job_id in self._job_view_state:
                     del self._job_view_state[job_id]
                 if job_id in self._job_timeline_message:
+                    cached_msg_id = self._job_timeline_message[job_id][1]
+                    logger.info(f"[TIMELINE-CACHE-DEL] Final response: job={job_id}, message_id={cached_msg_id}")
                     del self._job_timeline_message[job_id]
                 if job_id in self._job_should_recreate_timeline:
                     del self._job_should_recreate_timeline[job_id]
@@ -576,6 +586,8 @@ class TelegramUIPlugin:
                 self._job_should_recreate_timeline[job_id] = True
                 # Remove from timeline tracking since we just replaced it
                 if job_id in self._job_timeline_message:
+                    cached_msg_id = self._job_timeline_message[job_id][1]
+                    logger.info(f"[TIMELINE-CACHE-DEL] Intermediate: job={job_id}, message_id={cached_msg_id}")
                     del self._job_timeline_message[job_id]
 
         except Exception as e:
@@ -599,6 +611,15 @@ class TelegramUIPlugin:
             # Use the full summary view with Expand button
             text = self._format_summary_message(job, page=0)
             keyboard = self._create_summary_keyboard(job, page=0)
+        elif view_state.startswith("expanded"):
+            # User is browsing expanded tool details - preserve this view
+            # Extract page number from view_state (format: "expanded:{page}")
+            try:
+                page = int(view_state.split(":", 1)[1])
+            except (IndexError, ValueError):
+                page = 0
+            text = self._format_expanded_message(job, page=page)
+            keyboard = self._create_expanded_keyboard(job, page=page)
         else:
             # Default timeline view
             text = job.get_timeline_emoji(20)
@@ -629,6 +650,8 @@ class TelegramUIPlugin:
 
     async def _update_timeline(self, job_id: str, chat_id: int):
         """Update existing timeline respecting view state."""
+        start_time = asyncio.get_event_loop().time()
+        
         # Skip if timeline is completely disabled
         if self._is_timeline_disabled():
             logger.debug(f"Timeline disabled, skipping update for job {job_id}")
@@ -638,9 +661,13 @@ class TelegramUIPlugin:
         if not hasattr(self, '_channel') or self._channel is None:
             logger.debug(f"Channel not initialized yet, skipping timeline update for job {job_id}")
             return
-            
-        logger.info(f"DEBUG _update_timeline called for job={job_id}, chat_id={chat_id}")
-        logger.info(f"DEBUG _job_timeline_message has job={job_id in self._job_timeline_message}")
+        
+        # Log FULL state at start
+        logger.info(f"[TIMELINE-EDIT-START] job={job_id}, chat_id={chat_id}")
+        logger.info(f"[TIMELINE-STATE] job_in_cache={job_id in self._job_timeline_message}, "
+                    f"consumed_msgs={list(self._consumed_message_ids.keys())}, "
+                    f"sending_intermediate={self._job_sending_intermediate.get(job_id)}, "
+                    f"should_recreate={self._job_should_recreate_timeline.get(job_id)}")
         
         # ASSERT: Never update timeline while intermediate message is being sent
         # This prevents race conditions where we overwrite a message being converted to text
@@ -664,22 +691,38 @@ class TelegramUIPlugin:
             
             # ASSERT: Job must be in timeline cache to edit it
             if job_id not in self._job_timeline_message:
-                # This is a bug - job has message_id but we don't have it in cache
-                # This can happen if:
-                # 1. Timeline was consumed but job.message_id wasn't cleared
-                # 2. Cache was lost somehow
-                # 3. Race condition with consumption
-                assert False, \
-                    f"CRITICAL BUG: Job {job_id} not in timeline cache but has message_id {message_id}. " \
-                    f"Timeline was consumed but job.message_id was not cleared! " \
-                    f"Consumed messages: {[mid for mid, jid in self._consumed_message_ids.items() if jid == job_id]}"
+                # Job has message_id but not in cache - this can happen when:
+                # 1. Job was loaded from persistence after restart (cache is in-memory only)
+                # 2. Timeline was consumed but job.message_id wasn't cleared
+                # 3. Race condition
+                # Log the full state for debugging
+                consumed_list = [f"{mid}:{jid}" for mid, jid in self._consumed_message_ids.items() if jid == job_id]
+                cache_keys = list(self._job_timeline_message.keys())
+                logger.error(f"[TIMELINE-CACHE-MISS] Update failed: job={job_id}, message_id={message_id}, "
+                            f"consumed_for_job={consumed_list}, cache_jobs={cache_keys}, "
+                            f"should_recreate={self._job_should_recreate_timeline.get(job_id)}, "
+                            f"sending_intermediate={self._job_sending_intermediate.get(job_id)}")
+                # RE-ADD TO CACHE: If job has valid message_id and is not consumed, 
+                # re-add it to cache (happens after gateway restart)
+                if message_id not in self._consumed_message_ids:
+                    logger.info(f"[TIMELINE-CACHE-READD] Re-adding job {job_id} with message {message_id} to cache after restart")
+                    self._job_timeline_message[job_id] = (chat_id, message_id)
+                    # Continue with update instead of returning
+                else:
+                    # Message was consumed, clear it
+                    logger.warning(f"Job {job_id} has message_id {message_id} but not in timeline cache. "
+                                  f"Clearing stale message_id. This is normal after gateway restart.")
+                    await job_manager.set_message_id(job_id, None)
+                    return
             
             # ASSERT: Cached message_id must match job.message_id
             cached_msg_id = self._job_timeline_message[job_id][1]
-            assert cached_msg_id == message_id, \
-                f"CRITICAL BUG: Timeline cache mismatch for job {job_id}. " \
-                f"Cached message_id: {cached_msg_id}, Job message_id: {message_id}. " \
-                f"Race condition or stale cache!"
+            if cached_msg_id != message_id:
+                logger.error(f"Timeline cache mismatch for job {job_id}. "
+                            f"Cached: {cached_msg_id}, Job: {message_id}. "
+                            f"Clearing stale message_id.")
+                await job_manager.set_message_id(job_id, None)
+                return
             
             # We have a timeline, update our cache
             self._job_timeline_message[job_id] = (chat_id, message_id)
@@ -796,22 +839,16 @@ class TelegramUIPlugin:
             # Instead we log warnings and handle gracefully
             if callback_job_id and message_id:
                 # Check if intermediate message is being sent (race condition)
-                if self._job_sending_intermediate.get(callback_job_id, False):
-                    # assert False, f"CRITICAL BUG: Callback on message {message_id} for job {callback_job_id} " \
-                    #              f"while _job_sending_intermediate is True! " \
-                    #              f"Message is being converted to text - keyboard should have been removed!"
-                    logger.warning(f"Callback on message {message_id} for job {callback_job_id} while intermediate message in progress - ignoring")
-                    await query.answer("Message outdated", show_alert=True)
+                # BUT allow job_progress (View Details) to work even during intermediate updates
+                if self._job_sending_intermediate.get(callback_job_id, False) and not data.startswith("job_progress:"):
+                    logger.warning(f"[CALLBACK-BLOCKED] Intermediate in progress: msg={message_id}, job={callback_job_id}")
+                    await query.answer("⚠️ Message busy (intermediate update in progress)", show_alert=True)
                     return
                 
-                # Check if this message_id was consumed (shouldn't have callbacks)
-                if message_id in self._consumed_message_ids:
-                    # assert False, f"CRITICAL BUG: Callback triggered on consumed message {message_id} for job {callback_job_id}. " \
-                    #              f"This message was consumed by job {consumed_by} and should not have active callbacks!"
-                    consumed_by = self._consumed_message_ids.get(message_id)
-                    logger.warning(f"Callback on consumed message {message_id} for job {callback_job_id} (consumed by {consumed_by}) - ignoring")
-                    await query.answer("Message outdated", show_alert=True)
-                    return
+                # ASSERT: Message should not be consumed (if it is, that's a bug)
+                assert message_id not in self._consumed_message_ids, \
+                    f"CRITICAL BUG: Callback on consumed message {message_id} for job {callback_job_id}. " \
+                    f"Message was consumed by job {self._consumed_message_ids.get(message_id)} and should not have active callbacks!"
                 
                 # Check if job is in timeline cache (it should be for timeline callbacks)
                 if callback_job_id in self._job_timeline_message:
@@ -819,24 +856,20 @@ class TelegramUIPlugin:
                     if cached_message_id != message_id:
                         # For job_progress callbacks, this means stale state
                         if data.startswith("job_progress:"):
-                            # assert False, f"CRITICAL BUG: job_progress callback on stale message {message_id} " \
-                            #              f"for job {callback_job_id}. Cached message_id is {cached_message_id}. " \
-                            #              f"User clicked button on old message!"
-                            logger.warning(f"job_progress callback on stale message {message_id} for job {callback_job_id}. Cached message_id is {cached_message_id}. Ignoring.")
-                            await query.answer("Message outdated", show_alert=True)
+                            logger.warning(f"[CALLBACK-BLOCKED] Stale message: clicked_msg={message_id}, cached_msg={cached_message_id}, job={callback_job_id}")
+                            await query.answer(f"⚠️ Timeline updated (old message #{message_id}, current is #{cached_message_id})", show_alert=True)
                             return
                         logger.warning(f"Callback message_id {message_id} doesn't match cached {cached_message_id} for job {callback_job_id}")
                 elif data.startswith("job_progress:"):
                     # job_progress should only be on active timeline messages
-                    # assert False, f"CRITICAL BUG: job_progress callback on message {message_id} " \
-                    #              f"but job {callback_job_id} not in timeline cache! " \
-                    #              f"Either timeline was consumed without proper tracking, or this is a stale callback."
-                    logger.warning(f"job_progress callback on message {message_id} but job {callback_job_id} not in timeline cache - ignoring")
-                    await query.answer("Message outdated", show_alert=True)
+                    cache_jobs = list(self._job_timeline_message.keys())
+                    logger.warning(f"[CALLBACK-BLOCKED] Job not in cache: msg={message_id}, job={callback_job_id}, cache_jobs={cache_jobs}")
+                    await query.answer(f"⚠️ Timeline not tracked (job {callback_job_id[:8]}... not in cache)", show_alert=True)
                     return
             
             # Use callback lock to prevent race with _update_timeline for this job
             lock_acquired = False
+            lock_start = asyncio.get_event_loop().time()
             if callback_job_id:
                 lock = self._get_callback_lock(callback_job_id)
                 # Actually acquire the lock to prevent races
@@ -844,6 +877,9 @@ class TelegramUIPlugin:
                 try:
                     await asyncio.wait_for(lock.acquire(), timeout=2.0)
                     lock_acquired = True
+                    lock_wait_time = asyncio.get_event_loop().time() - lock_start
+                    if lock_wait_time > 0.5:
+                        logger.warning(f"[PERF] Slow lock acquisition: {lock_wait_time:.2f}s for job {callback_job_id}")
                 except asyncio.TimeoutError:
                     logger.warning(f"Callback lock timeout for job {callback_job_id}, proceeding anyway")
             logger.info(f"About to answer query for {data}")
@@ -1009,8 +1045,12 @@ class TelegramUIPlugin:
 
     async def _handle_view_toggle(self, query, job_id: str):
         """Toggle between timeline and summary/details view."""
+        start_time = asyncio.get_event_loop().time()
         logger.info(f"_handle_view_toggle called for job {job_id}")
         job = await job_manager.get_job(job_id)
+        get_job_time = asyncio.get_event_loop().time() - start_time
+        if get_job_time > 0.5:
+            logger.warning(f"[PERF] Slow get_job: {get_job_time:.2f}s for job {job_id}")
         if not job:
             logger.warning(f"Job {job_id} not found")
             await query.answer("Job not found")
@@ -1035,12 +1075,19 @@ class TelegramUIPlugin:
 
         from telegram import InlineKeyboardMarkup
         logger.info(f"About to edit message for job {job_id}")
+        edit_start = asyncio.get_event_loop().time()
         await query.edit_message_text(
             text,
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown",
         )
+        edit_time = asyncio.get_event_loop().time() - edit_start
+        if edit_time > 0.5:
+            logger.warning(f"[PERF] Slow edit_message_text: {edit_time:.2f}s for job {job_id}")
         logger.info(f"Message edited successfully for job {job_id}")
+        total_time = asyncio.get_event_loop().time() - start_time
+        if total_time > 1.0:
+            logger.warning(f"[PERF] Slow _handle_view_toggle total: {total_time:.2f}s for job {job_id}")
         await query.answer()
 
     def _create_summary_keyboard(self, job, page: int = 0) -> list:

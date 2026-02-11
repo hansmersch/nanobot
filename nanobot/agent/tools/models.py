@@ -371,12 +371,20 @@ class TestModelTool(Tool):
             if response.usage:
                 usage_info = f"\nTokens: {response.usage.get('total_tokens', 'N/A')} total"
 
+            # Include thinking/reasoning if available
+            thinking_info = ""
+            if response.thinking:
+                thinking_info = f"\n\n**Thinking**:\n```\n{response.thinking[:1000]}{'...' if len(response.thinking) > 1000 else ''}\n```"
+            elif response.reasoning_content:
+                thinking_info = f"\n\n**Reasoning**:\n```\n{response.reasoning_content[:1000]}{'...' if len(response.reasoning_content) > 1000 else ''}\n```"
+
             return (
                 f"✅ Model test successful!\n\n"
                 f"**Model**: `{model}`\n"
                 f"**Provider**: {provider_name or 'default'}\n"
                 f"**Response**: {content[:500]}{'...' if len(content) > 500 else ''}"
                 f"{usage_info}"
+                f"{thinking_info}"
             )
 
         except Exception as e:

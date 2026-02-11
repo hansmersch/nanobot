@@ -349,6 +349,15 @@ class EmbeddedIPythonKernel:
         stdout_capture = io.StringIO()
         stderr_capture = io.StringIO()
         
+        # Save the current sniffio async library to restore it after execution
+        # This prevents IPython/nest_asyncio from corrupting the async context
+        import sniffio
+        original_async_lib = None
+        try:
+            original_async_lib = sniffio.current_async_library()
+        except sniffio.AsyncLibraryNotFoundError:
+            pass
+        
         try:
             with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
                 if self._shell:
@@ -382,6 +391,15 @@ class EmbeddedIPythonKernel:
         finally:
             stdout_capture.close()
             stderr_capture.close()
+            
+            # Restore the sniffio async library context to prevent corruption
+            # of the main event loop's async context (fixes AsyncLibraryNotFoundError)
+            if original_async_lib:
+                try:
+                    # Set the async library back to asyncio
+                    sniffio._impl.current_async_library_cvar.set(original_async_lib)
+                except Exception:
+                    pass
         
         return result
     

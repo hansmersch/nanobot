@@ -266,7 +266,7 @@ PROVIDERS: tuple[ProviderSpec, ...] = (
         env_key="MOONSHOT_API_KEY",
         display_name="Moonshot",
         litellm_prefix="moonshot",          # kimi-k2.5 → moonshot/kimi-k2.5
-        skip_prefixes=("moonshot/", "openrouter/"),
+        skip_prefixes=("moonshot/", "openrouter/", "opencode/"),  # don't prefix OpenCode Zen models
         env_extras=(
             ("MOONSHOT_API_BASE", "{api_base}"),
         ),
