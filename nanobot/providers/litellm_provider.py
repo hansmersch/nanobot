@@ -9,6 +9,7 @@ from litellm import acompletion
 
 from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
 from nanobot.providers.registry import find_by_model, find_gateway
+from nanobot.providers.opencode import is_opencode_model, strip_opencode_prefix, chat_opencode
 
 
 class LiteLLMProvider(LLMProvider):
@@ -120,8 +121,20 @@ class LiteLLMProvider(LLMProvider):
         Returns:
             LLMResponse with content and/or tool calls.
         """
-        model = self._resolve_model(model or self.default_model)
-        
+        original_model = model or self.default_model
+
+        # Route OpenCode models FIRST (before resolving) - uses separate OpenAI client
+        if is_opencode_model(original_model):
+            return await chat_opencode(
+                model=strip_opencode_prefix(original_model),
+                messages=messages,
+                tools=tools,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+
+        model = self._resolve_model(original_model)
+
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -162,7 +175,7 @@ class LiteLLMProvider(LLMProvider):
         """Parse LiteLLM response into our standard format."""
         choice = response.choices[0]
         message = choice.message
-        
+
         tool_calls = []
         if hasattr(message, "tool_calls") and message.tool_calls:
             for tc in message.tool_calls:
@@ -173,13 +186,13 @@ class LiteLLMProvider(LLMProvider):
                         args = json.loads(args)
                     except json.JSONDecodeError:
                         args = {"raw": args}
-                
+
                 tool_calls.append(ToolCallRequest(
                     id=tc.id,
                     name=tc.function.name,
                     arguments=args,
                 ))
-        
+
         usage = {}
         if hasattr(response, "usage") and response.usage:
             usage = {
@@ -187,15 +200,38 @@ class LiteLLMProvider(LLMProvider):
                 "completion_tokens": response.usage.completion_tokens,
                 "total_tokens": response.usage.total_tokens,
             }
-        
-        reasoning_content = getattr(message, "reasoning_content", None)
-        
+
+        # Extract thinking/reasoning content from various places
+        thinking_content = None
+        if hasattr(message, "thinking") and message.thinking:
+            thinking_content = message.thinking
+        elif hasattr(message, "reasoning_content") and message.reasoning_content:
+            thinking_content = message.reasoning_content
+        elif hasattr(message, "reasoning") and message.reasoning:
+            thinking_content = message.reasoning
+
+        # Check provider_specific_fields for thinking content
+        if not thinking_content and hasattr(response, "provider_specific_fields"):
+            psf = response.provider_specific_fields
+            if psf:
+                if "thinking" in psf:
+                    thinking_content = psf["thinking"]
+                elif "reasoning_content" in psf:
+                    thinking_content = psf["reasoning_content"]
+
+        content = message.content
+        if not content and thinking_content:
+            # Use thinking as main content if content is empty
+            content = thinking_content
+            thinking_content = None
+
         return LLMResponse(
-            content=message.content,
+            content=content,
             tool_calls=tool_calls,
             finish_reason=choice.finish_reason or "stop",
             usage=usage,
-            reasoning_content=reasoning_content,
+            reasoning_content=thinking_content,
+            thinking=thinking_content,
         )
     
     def get_default_model(self) -> str:
